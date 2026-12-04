@@ -83,6 +83,7 @@ void TestQuotingRoundTrip() {
         L"trail\\\\",
         L"mix\\\" ",
         L"inner密碼#1",
+        L"測試123",
         L"a&b^c|d",
         L"結束\\",
     };
@@ -95,8 +96,10 @@ void TestQuotingRoundTrip() {
         }
     }
 
-    const std::wstring bandizip = QuoteArg(L"-p:" + std::wstring(L"inner密碼#1"));
-    Expect(UnquoteArg(bandizip) == L"-p:inner密碼#1", "bandizip password switch keeps unicode");
+    const std::wstring bandizip = QuoteArg(L"-p:" + std::wstring(L"測試123"));
+    Expect(UnquoteArg(bandizip) == L"-p:測試123", "bandizip password switch keeps unicode");
+    const std::wstring seven_unicode = QuoteArg(L"-p" + std::wstring(L"測試123"));
+    Expect(UnquoteArg(seven_unicode) == L"-p測試123", "7-zip password switch keeps unicode");
     const std::wstring seven = QuoteArg(L"-p" + std::wstring(L"a b\"c\\"));
     Expect(UnquoteArg(seven) == L"-pa b\"c\\", "7-zip password switch keeps spaces, quotes, and slashes");
 }

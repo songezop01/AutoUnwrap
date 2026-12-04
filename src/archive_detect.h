@@ -7,9 +7,18 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace detect {
 
@@ -329,36 +338,124 @@ inline bool ReadVint(const uint8_t* data, size_t avail, size_t& used, uint64_t& 
     return true;
 }
 
-template <typename Src>
-bool ValidateRar(const Src& src, uint64_t offset, Candidate& out) {
-    uint8_t header[32];
-    const size_t got_len = std::min<uint64_t>(32, src.size() > offset ? src.size() - offset : 0);
-    if (got_len < 16 || !src.read(offset, header, got_len)) return false;
-    const bool rar4 = header[0] == 'R' && header[1] == 'a' && header[2] == 'r' && header[3] == '!' &&
-                      header[4] == 0x1A && header[5] == 0x07 && header[6] == 0x00;
-    const bool rar5 = header[0] == 'R' && header[1] == 'a' && header[2] == 'r' && header[3] == '!' &&
-                      header[4] == 0x1A && header[5] == 0x07 && header[6] == 0x01 && header[7] == 0x00;
-    if (!rar4 && !rar5) return false;
-    if (rar4) {
-        const uint8_t type = header[9];
-        const uint16_t size = ReadLe16(header + 12);
-        if (type != 0x73 || size < 7 || size > 4096) return false;
-    } else {
+// RAR5 vint: 7-bit groups, little-endian, high bit means another byte follows.
+// Up to 10 bytes. 0x80 is a zero group used to pre-allocate a vint.
+inline bool ReadRarVint(const uint8_t* data, size_t avail, size_t& used, uint64_t& value) {
+    value = 0;
+    used = 0;
+    for (size_t i = 0; i < 10 && i < avail; ++i) {
+        const uint8_t byte = data[i];
+        const uint64_t bits = byte & 0x7Fu;
+        if (i == 9 && bits > 1) return false;
+        value |= bits << (7 * i);
+        used = i + 1;
+        if ((byte & 0x80u) == 0) return true;
+    }
+    return false;
+}
+
+inline bool SkipRarVint(const uint8_t* data, size_t avail, size_t& cursor) {
+    size_t used = 0;
+    uint64_t value = 0;
+    if (cursor > avail || !ReadRarVint(data + cursor, avail - cursor, used, value)) return false;
+    cursor += used;
+    return true;
+}
+
+inline bool WalkRarExtra(const uint8_t* data, size_t size) {
+    size_t cursor = 0;
+    while (cursor < size) {
         size_t used = 0;
-        uint64_t crc = 0, hsize = 0, type = 0;
-        size_t cursor = 8;
-        if (!ReadVint(header + cursor, got_len - cursor, used, crc)) return false;
+        uint64_t record = 0;
+        if (!ReadRarVint(data + cursor, size - cursor, used, record)) return false;
         cursor += used;
-        if (!ReadVint(header + cursor, got_len - cursor, used, hsize)) return false;
+        if (record > size - cursor) return false;
+        cursor += static_cast<size_t>(record);
+    }
+    return cursor == size;
+}
+
+template <typename Src>
+bool ValidateRar4(const Src& src, uint64_t offset, Candidate& out) {
+    uint8_t block[8];
+    if (!ReadExact(src, offset + 7, block, 7)) return false;
+    const uint8_t type = block[2];
+    const uint16_t flags = ReadLe16(block + 3);
+    const uint16_t size = ReadLe16(block + 5);
+    // MAIN_HEAD. Flags may include 0x0080 (encrypted headers), solid, volume, recovery, lock.
+    if (type != 0x73 || size < 7) return false;
+    if (static_cast<uint64_t>(size) > src.size() - offset - 7) return false;
+    (void)flags;
+    out.kind = Kind::Rar;
+    out.offset = offset;
+    out.length = src.size() - offset;
+    // A valid RAR at byte 0 outranks a later header copy inside a recovery record.
+    out.score = offset == 0 ? 130 : 110;
+    return true;
+}
+
+template <typename Src>
+bool ValidateRar5(const Src& src, uint64_t offset, Candidate& out) {
+    uint8_t crc_bytes[4];
+    if (!ReadExact(src, offset + 8, crc_bytes, 4)) return false;
+    const uint32_t stored_crc = ReadLe32(crc_bytes);
+    uint8_t size_bytes[10];
+    const uint64_t size_pos = offset + 12;
+    const size_t size_avail = static_cast<size_t>(std::min<uint64_t>(10, src.size() - size_pos));
+    if (size_avail == 0 || !src.read(size_pos, size_bytes, size_avail)) return false;
+    size_t size_used = 0;
+    uint64_t header_size = 0;
+    if (!ReadRarVint(size_bytes, size_avail, size_used, header_size)) return false;
+    if (header_size > 2ull * 1024ull * 1024ull) return false;
+    if (size_pos + size_used + header_size > src.size()) return false;
+    std::vector<uint8_t> covered(size_used + static_cast<size_t>(header_size));
+    if (!src.read(size_pos, covered.data(), covered.size())) return false;
+    if (Crc32(covered.data(), covered.size()) != stored_crc) return false;
+
+    size_t cursor = size_used;
+    size_t type_used = 0;
+    uint64_t type = 0;
+    if (!ReadRarVint(covered.data() + cursor, covered.size() - cursor, type_used, type)) return false;
+    cursor += type_used;
+    // 1 = main header, 4 = archive encryption header (encrypted headers follow).
+    if (type != 1 && type != 4) return false;
+    size_t flags_used = 0;
+    uint64_t header_flags = 0;
+    if (!ReadRarVint(covered.data() + cursor, covered.size() - cursor, flags_used, header_flags)) return false;
+    cursor += flags_used;
+    uint64_t extra_size = 0;
+    if ((header_flags & 0x0001u) != 0) {
+        size_t used = 0;
+        if (!ReadRarVint(covered.data() + cursor, covered.size() - cursor, used, extra_size)) return false;
         cursor += used;
-        if (cursor >= got_len || !ReadVint(header + cursor, got_len - cursor, used, type)) return false;
-        if (type != 1 || hsize == 0 || hsize > 1024 * 1024) return false;
+    }
+    if ((header_flags & 0x0002u) != 0 && !SkipRarVint(covered.data(), covered.size(), cursor)) return false;
+    if (type == 1) {
+        size_t used = 0;
+        uint64_t archive_flags = 0;
+        if (!ReadRarVint(covered.data() + cursor, covered.size() - cursor, used, archive_flags)) return false;
+        cursor += used;
+        if ((archive_flags & 0x0002u) != 0 && !SkipRarVint(covered.data(), covered.size(), cursor)) return false;
+        if (cursor + extra_size != covered.size()) return false;
+        if (extra_size > 0 && !WalkRarExtra(covered.data() + cursor, static_cast<size_t>(extra_size))) return false;
     }
     out.kind = Kind::Rar;
     out.offset = offset;
     out.length = src.size() - offset;
-    out.score = 100 + (offset > 0 ? 20 : 0);
+    out.score = offset == 0 ? 130 : 110;
     return true;
+}
+
+template <typename Src>
+bool ValidateRar(const Src& src, uint64_t offset, Candidate& out) {
+    uint8_t signature[8];
+    if (src.size() < offset + 7 || !src.read(offset, signature, std::min<uint64_t>(8, src.size() - offset))) return false;
+    const bool mark = signature[0] == 'R' && signature[1] == 'a' && signature[2] == 'r' && signature[3] == '!' &&
+                      signature[4] == 0x1A && signature[5] == 0x07;
+    if (!mark) return false;
+    if (signature[6] == 0x00) return ValidateRar4(src, offset, out);
+    if (signature[6] == 0x01 && src.size() >= offset + 8 && signature[7] == 0x00) return ValidateRar5(src, offset, out);
+    return false;
 }
 
 template <typename Src>
@@ -693,24 +790,86 @@ struct MemorySource {
 
 class FileSource {
 public:
-    explicit FileSource(const std::filesystem::path& path) : file_(path, std::ios::binary) {
-        if (!file_) return;
-        file_.seekg(0, std::ios::end);
-        const auto end = file_.tellg();
-        if (end > 0) n_ = static_cast<uint64_t>(end);
-        file_.clear();
-        file_.seekg(0);
+    explicit FileSource(const std::filesystem::path& path) {
+#ifdef _WIN32
+        handle_ = CreateFileW(path.c_str(), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE) {
+            handle_ = nullptr;
+            return;
+        }
+        LARGE_INTEGER size{};
+        if (!GetFileSizeEx(handle_, &size) || size.QuadPart < 0) {
+            CloseHandle(handle_);
+            handle_ = nullptr;
+            return;
+        }
+        n_ = static_cast<uint64_t>(size.QuadPart);
+#else
+        fd_ = ::open(path.c_str(), O_RDONLY);
+        if (fd_ < 0) return;
+        struct stat st{};
+        if (fstat(fd_, &st) != 0 || st.st_size < 0) {
+            ::close(fd_);
+            fd_ = -1;
+            return;
+        }
+        n_ = static_cast<uint64_t>(st.st_size);
+#endif
+    }
+    FileSource(const FileSource&) = delete;
+    FileSource& operator=(const FileSource&) = delete;
+    ~FileSource() {
+#ifdef _WIN32
+        if (handle_ != nullptr) CloseHandle(handle_);
+#else
+        if (fd_ >= 0) ::close(fd_);
+#endif
     }
     uint64_t size() const { return n_; }
     bool read(uint64_t offset, uint8_t* dst, size_t len) const {
-        if (!file_ || offset + len > n_) return false;
-        file_.clear();
-        file_.seekg(static_cast<std::streamoff>(offset));
-        file_.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(len));
-        return static_cast<size_t>(file_.gcount()) == len;
+        if (dst == nullptr || offset > n_ || len > n_ - offset) return false;
+        if (len == 0) return true;
+#ifdef _WIN32
+        if (handle_ == nullptr) return false;
+        uint8_t* out = dst;
+        uint64_t pos = offset;
+        size_t left = len;
+        while (left > 0) {
+            LARGE_INTEGER li;
+            li.QuadPart = static_cast<LONGLONG>(pos);
+            if (!SetFilePointerEx(handle_, li, nullptr, FILE_BEGIN)) return false;
+            const DWORD ask = static_cast<DWORD>(std::min<size_t>(left, 1u << 20));
+            DWORD got = 0;
+            if (!ReadFile(handle_, out, ask, &got, nullptr) || got == 0) return false;
+            out += got;
+            pos += got;
+            left -= got;
+        }
+        return true;
+#else
+        if (fd_ < 0) return false;
+        uint8_t* out = dst;
+        uint64_t pos = offset;
+        size_t left = len;
+        while (left > 0) {
+            const size_t ask = std::min<size_t>(left, 1u << 20);
+            const ssize_t got = ::pread(fd_, out, ask, static_cast<off_t>(pos));
+            if (got <= 0) return false;
+            out += got;
+            pos += static_cast<uint64_t>(got);
+            left -= static_cast<size_t>(got);
+        }
+        return true;
+#endif
     }
 private:
-    mutable std::ifstream file_;
+#ifdef _WIN32
+    HANDLE handle_ = nullptr;
+#else
+    int fd_ = -1;
+#endif
     uint64_t n_ = 0;
 };
 
