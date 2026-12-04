@@ -45,7 +45,7 @@ static constexpr UINT WM_APP_FIRST_RUN = WM_APP + 3;
 static constexpr UINT WM_APP_STATUS = WM_APP + 4;
 static constexpr UINT WM_APP_REQUEST_PASSWORD = WM_APP + 5;
 static constexpr int MAX_LAYERS = 8;
-static constexpr wchar_t APP_VERSION[] = L"3.1.1";
+static constexpr wchar_t APP_VERSION[] = L"3.1.2";
 
 static constexpr int ID_LOG = 1001;
 static constexpr int ID_PASSWORDS = 1002;
@@ -1942,50 +1942,92 @@ static void RemoveTempPath(const fs::path& path) {
     fs::remove(path, ec);
 }
 
+static bool ReadFileRange(const fs::path& path, uint64_t offset, void* dst, size_t len) {
+    if (dst == nullptr || len == 0) return len == 0;
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    auto* out = static_cast<uint8_t*>(dst);
+    uint64_t pos = offset;
+    size_t left = len;
+    bool ok = true;
+    while (left > 0) {
+        LARGE_INTEGER li;
+        li.QuadPart = static_cast<LONGLONG>(pos);
+        if (!SetFilePointerEx(file, li, nullptr, FILE_BEGIN)) {
+            ok = false;
+            break;
+        }
+        const DWORD ask = static_cast<DWORD>(std::min<size_t>(left, 1u << 20));
+        DWORD got = 0;
+        if (!ReadFile(file, out, ask, &got, nullptr) || got == 0) {
+            ok = false;
+            break;
+        }
+        out += got;
+        pos += got;
+        left -= got;
+    }
+    CloseHandle(file);
+    return ok;
+}
+
 static fs::path CarvePayload(const fs::path& source, uint64_t offset, uint64_t length, ArchiveKind kind, const fs::path& directory) {
     std::error_code ec;
     const uintmax_t file_size = fs::file_size(source, ec);
     if (ec || offset > file_size) return {};
-    if (length == 0 || offset + length > file_size) length = static_cast<uint64_t>(file_size - offset);
+    if (length == 0 || offset > static_cast<uint64_t>(file_size) ||
+        length > static_cast<uint64_t>(file_size) - offset) {
+        length = static_cast<uint64_t>(file_size) - offset;
+    }
     fs::create_directories(directory, ec);
     fs::path target = directory / (L"payload_" + std::to_wstring(offset) + ExtensionFor(kind));
-    std::ifstream input(source, std::ios::binary);
     std::ofstream output(target, std::ios::binary | std::ios::trunc);
-    if (!input || !output) return {};
-    input.seekg(static_cast<std::streamoff>(offset));
+    if (!output) return {};
     std::vector<char> buffer(1024 * 1024);
     uint64_t left = length;
-    while (left > 0 && input && output) {
-        const std::streamsize ask = static_cast<std::streamsize>(std::min<uint64_t>(buffer.size(), left));
-        input.read(buffer.data(), ask);
-        const std::streamsize got = input.gcount();
-        if (got <= 0) break;
-        output.write(buffer.data(), got);
-        left -= static_cast<uint64_t>(got);
+    uint64_t pos = offset;
+    while (left > 0) {
+        const size_t ask = static_cast<size_t>(std::min<uint64_t>(buffer.size(), left));
+        if (!ReadFileRange(source, pos, buffer.data(), ask)) {
+            output.close();
+            RemoveTempPath(target);
+            return {};
+        }
+        output.write(buffer.data(), static_cast<std::streamsize>(ask));
+        if (!output) {
+            output.close();
+            RemoveTempPath(target);
+            return {};
+        }
+        pos += ask;
+        left -= ask;
     }
     output.close();
     return target;
 }
 
 static uint64_t FingerprintFile(const fs::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) return 0;
+    std::error_code ec;
+    const uintmax_t size = fs::file_size(path, ec);
+    if (ec) return 0;
     uint64_t hash = 14695981039346656037ull;
     auto mix = [&hash](unsigned char byte) {
         hash ^= byte;
         hash *= 1099511628211ull;
     };
-    std::error_code ec;
-    const uintmax_t size = fs::file_size(path, ec);
     for (int i = 0; i < 8; ++i) mix(static_cast<unsigned char>((static_cast<uint64_t>(size) >> (8 * i)) & 0xFF));
     std::vector<char> buffer(64 * 1024);
-    input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-    for (std::streamsize i = 0; i < input.gcount(); ++i) mix(static_cast<unsigned char>(buffer[static_cast<size_t>(i)]));
-    if (!ec && size > buffer.size()) {
-        input.clear();
-        input.seekg(static_cast<std::streamoff>(size - buffer.size()));
-        input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-        for (std::streamsize i = 0; i < input.gcount(); ++i) mix(static_cast<unsigned char>(buffer[static_cast<size_t>(i)]));
+    const size_t head = static_cast<size_t>(std::min<uintmax_t>(buffer.size(), size));
+    if (head > 0 && ReadFileRange(path, 0, buffer.data(), head)) {
+        for (size_t i = 0; i < head; ++i) mix(static_cast<unsigned char>(buffer[i]));
+    }
+    if (size > head) {
+        const uint64_t tail_at = static_cast<uint64_t>(size - head);
+        if (ReadFileRange(path, tail_at, buffer.data(), head)) {
+            for (size_t i = 0; i < head; ++i) mix(static_cast<unsigned char>(buffer[i]));
+        }
     }
     return hash == 0 ? 1 : hash;
 }
@@ -2007,9 +2049,10 @@ static ExtractionResult TestAndExtract(const ArchiveGroup& group, const fs::path
     }
     std::error_code size_ec;
     const uintmax_t archive_bytes = fs::file_size(group.primary, size_ec);
-    uintmax_t activity_limit = archive_bytes > 0 ? archive_bytes * 80 : 64ull * 1024ull * 1024ull;
+    constexpr uintmax_t kActivityCap = 8ull * 1024ull * 1024ull * 1024ull;
+    uintmax_t activity_limit = kActivityCap;
+    if (archive_bytes > 0 && archive_bytes <= kActivityCap / 80) activity_limit = archive_bytes * 80;
     if (activity_limit < 64ull * 1024ull * 1024ull) activity_limit = 64ull * 1024ull * 1024ull;
-    if (activity_limit > 8ull * 1024ull * 1024ull * 1024ull) activity_limit = 8ull * 1024ull * 1024ull * 1024ull;
     ULARGE_INTEGER free_bytes{};
     if (GetDiskFreeSpaceExW(destination.c_str(), &free_bytes, nullptr, nullptr) && free_bytes.QuadPart > 8ull * 1024ull * 1024ull) {
         const uintmax_t usable = static_cast<uintmax_t>(free_bytes.QuadPart - 8ull * 1024ull * 1024ull);

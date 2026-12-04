@@ -2,9 +2,11 @@
 #include "../src/engine_status.h"
 
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -189,6 +191,79 @@ void TestZipMathAndContainers() {
     Expect(found_rar.kind == detect::Kind::Rar && found_rar.offset == rar_at, "rar mark plus main header after mp4");
 }
 
+const uint8_t kRar5QuickOpen[] = {
+    0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00, 0x49, 0xA4, 0x07, 0x21, 0x10, 0x01, 0x05, 0x0C,
+    0x00, 0x0B, 0x01, 0x01, 0xD4, 0x91, 0xC5, 0xA1, 0x8B, 0x80, 0x80, 0x80, 0x00, 0x24, 0xAB, 0x09,
+    0x4F, 0xC7, 0x01, 0x02, 0x03, 0x3C, 0x80, 0xB0, 0xFD, 0xCD, 0x85, 0x80, 0x00, 0x04, 0x92, 0xB9,
+    0xE2, 0xEE, 0x85, 0x80, 0x00, 0x20, 0xC3, 0xBB, 0x3B, 0x2F, 0x80, 0x41, 0x00, 0x70, 0x41, 0x41
+};
+
+struct HugeSource {
+    uint64_t n = 5ull << 30;
+    uint64_t size() const { return n; }
+    bool read(uint64_t offset, uint8_t* dst, size_t len) const {
+        if (offset > n || len > n - offset) return false;
+        std::memset(dst, 0, len);
+        if (offset < sizeof(kRar5QuickOpen)) {
+            const size_t take = std::min(len, sizeof(kRar5QuickOpen) - static_cast<size_t>(offset));
+            std::memcpy(dst, kRar5QuickOpen + offset, take);
+        }
+        return true;
+    }
+};
+
+void TestRarAndLargeFiles() {
+    detect::MemorySource sample{kRar5QuickOpen, sizeof(kRar5QuickOpen)};
+    const auto found = detect::FindArchives(sample);
+    Expect(!found.empty() && found.front().kind == detect::Kind::Rar && found.front().offset == 0,
+           "RAR5 main header with padded locator vint");
+
+    const uint8_t rar4_encrypted[] = {
+        0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00,
+        0x00, 0x00, 0x73, 0x80, 0x00, 0x0F, 0x00,
+        0, 0, 0, 0, 0, 0, 0, 0
+    };
+    detect::MemorySource rar4{rar4_encrypted, sizeof(rar4_encrypted)};
+    const auto rar4_found = detect::FindArchives(rar4);
+    Expect(!rar4_found.empty() && rar4_found.front().kind == detect::Kind::Rar,
+           "RAR4 main header with encrypted-header flag");
+
+    auto wrapped = Mp4(40);
+    const uint64_t at = wrapped.size();
+    wrapped.insert(wrapped.end(), kRar5QuickOpen, kRar5QuickOpen + sizeof(kRar5QuickOpen));
+    const auto embedded = Best(wrapped);
+    Expect(embedded.kind == detect::Kind::Rar && embedded.offset == at, "RAR5 after an MP4 box");
+
+    HugeSource huge;
+    const auto huge_found = detect::FindArchives(huge);
+    Expect(!huge_found.empty() && huge_found.front().kind == detect::Kind::Rar && huge_found.front().offset == 0,
+           "RAR5 at offset 0 of a >4 GiB source");
+    Expect(huge_found.front().length == huge.size(), "RAR length uses 64-bit file size");
+
+    const char* path = "/tmp/au-sparse-over-4g.bin";
+    const int fd = ::open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    Expect(fd >= 0, "create sparse file");
+    if (fd >= 0) {
+        const off_t bytes = static_cast<off_t>(5ull << 30);
+        Expect(::ftruncate(fd, bytes) == 0, "truncate sparse file past 4 GiB");
+        Expect(::pwrite(fd, kRar5QuickOpen, sizeof(kRar5QuickOpen), 0) == static_cast<ssize_t>(sizeof(kRar5QuickOpen)),
+               "write header at start");
+        const char mark[] = {'M', 'A', 'R', 'K'};
+        const off_t mark_at = static_cast<off_t>(4ull << 30) + 100;
+        Expect(::pwrite(fd, mark, 4, mark_at) == 4, "write marker past 4 GiB");
+        ::close(fd);
+        detect::FileSource file(path);
+        Expect(file.size() == 5ull << 30, "sparse file size is 5 GiB");
+        uint8_t got[4] = {};
+        Expect(file.read(static_cast<uint64_t>(mark_at), got, 4) && std::memcmp(got, mark, 4) == 0,
+               "read past 4 GiB");
+        const auto detected = detect::FindArchivesInFile(path);
+        Expect(!detected.empty() && detected.front().kind == detect::Kind::Rar && detected.front().offset == 0,
+               "detect RAR5 in a sparse file larger than 4 GiB");
+        ::unlink(path);
+    }
+}
+
 void TestVolumes() {
     const std::vector<std::wstring> names = {L"set.7z.001.mp4", L"set.7z.003.mp4", L"notes.txt"};
     const auto plan = detect::PlanVolumes(names, L"set.7z.001.mp4");
@@ -216,6 +291,7 @@ void TestVerdicts() {
 
 int main() {
     TestZipMathAndContainers();
+    TestRarAndLargeFiles();
     TestVolumes();
     TestVerdicts();
     if (g_failures) {
