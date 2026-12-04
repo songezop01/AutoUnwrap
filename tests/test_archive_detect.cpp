@@ -1,7 +1,7 @@
 #include "../src/archive_detect.h"
 #include "../src/engine_status.h"
 
-#include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -35,7 +35,6 @@ std::vector<uint8_t> StoredZip(const std::string& name, const std::string& paylo
     std::vector<uint8_t> local;
     Append(local, "PK\x03\x04", 4);
     AppendLe16(local, 20);
-    AppendLe16(local, 0);
     AppendLe16(local, 0);
     AppendLe16(local, 0);
     AppendLe16(local, 0);
@@ -127,6 +126,56 @@ void TestZipMathAndContainers() {
     junk.insert(junk.end(), 9, 0x5A);
     const auto prefixed = Best(junk);
     Expect(prefixed.kind == detect::Kind::Zip && prefixed.offset == 48, "junk prefix uses EOCD math");
+
+    auto absolute = zip;
+    const auto prefix_bytes = Mp4(80);
+    const uint32_t prefix = static_cast<uint32_t>(prefix_bytes.size());
+    const auto eocd = static_cast<uint32_t>(absolute.size() - 22);
+    auto patch32 = [&](size_t at, uint32_t value) {
+        for (int i = 0; i < 4; ++i) absolute[at + i] = static_cast<uint8_t>((value >> (8 * i)) & 0xFF);
+    };
+    const uint32_t cd_off = absolute[eocd + 16] | (absolute[eocd + 17] << 8) |
+                            (absolute[eocd + 18] << 16) | (absolute[eocd + 19] << 24);
+    patch32(eocd + 16, cd_off + prefix);
+    // First central-directory entry begins at the original cd_off; local-header offset is at +42.
+    patch32(cd_off + 42, prefix);
+    std::vector<uint8_t> host = prefix_bytes;
+    host.insert(host.end(), absolute.begin(), absolute.end());
+    const auto adjusted = Best(host);
+    Expect(adjusted.kind == detect::Kind::Zip && adjusted.offset == prefix,
+           "host-relative ZIP offsets carve at the local header, not at 0");
+    uint8_t head[8] = {};
+    std::memcpy(head, host.data(), 8);
+    Expect(detect::ShouldCarve(adjusted, head, 8), "media host is carved even if a naive start is 0");
+
+    std::vector<uint8_t> zip64 = host;
+    const uint64_t classic = zip64.size() - 22;
+    const uint32_t z_cd_size = zip64[classic + 12] | (zip64[classic + 13] << 8) |
+                               (zip64[classic + 14] << 16) | (zip64[classic + 15] << 24);
+    const uint32_t z_cd_off = zip64[classic + 16] | (zip64[classic + 17] << 8) |
+                              (zip64[classic + 18] << 16) | (zip64[classic + 19] << 24);
+    std::vector<uint8_t> zrec(56, 0);
+    zrec[0] = 'P'; zrec[1] = 'K'; zrec[2] = 0x06; zrec[3] = 0x06;
+    for (int i = 0; i < 8; ++i) zrec[4 + i] = static_cast<uint8_t>(((56u - 12u) >> (8 * i)) & 0xFF);
+    for (int i = 0; i < 4; ++i) {
+        zrec[40 + i] = static_cast<uint8_t>((z_cd_size >> (8 * i)) & 0xFF);
+        zrec[48 + i] = static_cast<uint8_t>((z_cd_off >> (8 * i)) & 0xFF);
+    }
+    std::vector<uint8_t> loc(20, 0);
+    loc[0] = 'P'; loc[1] = 'K'; loc[2] = 0x06; loc[3] = 0x07;
+    for (int i = 0; i < 8; ++i) loc[8 + i] = static_cast<uint8_t>((classic >> (8 * i)) & 0xFF);
+    loc[16] = 1;
+    zip64.insert(zip64.begin() + static_cast<std::ptrdiff_t>(classic), zrec.begin(), zrec.end());
+    zip64.insert(zip64.begin() + static_cast<std::ptrdiff_t>(classic + zrec.size()), loc.begin(), loc.end());
+    const uint64_t moved = classic + zrec.size() + loc.size();
+    for (int i = 0; i < 4; ++i) {
+        zip64[moved + 8 + i] = 0xFF;
+        zip64[moved + 12 + i] = 0xFF;
+        zip64[moved + 16 + i] = 0xFF;
+    }
+    const auto zip64_found = Best(zip64);
+    Expect(zip64_found.kind == detect::Kind::Zip && zip64_found.offset == prefix,
+           "ZIP64 locator with host-relative offsets still finds the local header");
 
     std::vector<uint8_t> corrupt = {'P', 'K', 0x03, 0x04};
     corrupt.insert(corrupt.end(), 32, 0);

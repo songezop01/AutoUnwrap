@@ -47,9 +47,16 @@ int main(int argc, char** argv) {
         std::cout << "NONE\n";
         return 0;
     }
+    uint8_t head[8] = {};
+    {
+        std::ifstream input(argv[1], std::ios::binary);
+        if (input) input.read(reinterpret_cast<char*>(head), sizeof(head));
+    }
     for (const auto& candidate : found) {
+        const bool carve = detect::ShouldCarve(candidate, head, sizeof(head));
         std::cout << detect::KindNameAscii(candidate.kind) << " offset=" << candidate.offset
-                  << " length=" << candidate.length << " score=" << candidate.score << "\n";
+                  << " length=" << candidate.length << " score=" << candidate.score
+                  << " carve=" << (carve ? "yes" : "no") << "\n";
     }
     return 0;
 }

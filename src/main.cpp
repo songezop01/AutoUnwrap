@@ -45,7 +45,7 @@ static constexpr UINT WM_APP_FIRST_RUN = WM_APP + 3;
 static constexpr UINT WM_APP_STATUS = WM_APP + 4;
 static constexpr UINT WM_APP_REQUEST_PASSWORD = WM_APP + 5;
 static constexpr int MAX_LAYERS = 8;
-static constexpr wchar_t APP_VERSION[] = L"3.1.0";
+static constexpr wchar_t APP_VERSION[] = L"3.1.1";
 
 static constexpr int ID_LOG = 1001;
 static constexpr int ID_PASSWORDS = 1002;
@@ -2023,7 +2023,18 @@ static ExtractionResult TestAndExtract(const ArchiveGroup& group, const fs::path
         if (saw_password || saw_volume || saw_disk || g_cancel_requested.load()) break;
         const detect::Candidate& candidate = candidates[candidate_index];
         const ArchiveKind kind = FromDetectKind(candidate.kind);
-        const bool carve = candidate.offset > 0 ||
+        uint8_t head[8] = {};
+        {
+            std::ifstream head_input(group.primary, std::ios::binary);
+            if (head_input) head_input.read(reinterpret_cast<char*>(head), sizeof(head));
+        }
+        const bool signature_at_start = detect::SignatureMatches(candidate.kind, head, sizeof(head));
+        if (candidate.offset == 0 && !signature_at_start) {
+            saw_open = true;
+            AppendLog(L"檔頭不是這個壓縮格式的簽章，不會把整個檔案交給解壓工具。");
+            continue;
+        }
+        const bool carve = detect::ShouldCarve(candidate, head, sizeof(head)) ||
                            (candidate.length > 0 && archive_bytes > candidate.offset + candidate.length);
         fs::path carved;
         fs::path archive = group.primary;
@@ -2790,7 +2801,53 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM 
     return DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
+static int RunDetectMode(const std::wstring& path, const std::wstring& out_path) {
+    const auto found = detect::FindArchivesInFile(std::filesystem::path(path));
+    uint8_t head[8] = {};
+    {
+        std::ifstream input(std::filesystem::path(path), std::ios::binary);
+        if (input) input.read(reinterpret_cast<char*>(head), sizeof(head));
+    }
+    std::string text;
+    if (found.empty()) {
+        text = "kind=NONE\toffset=0\tlength=0\tcarve=no\n";
+    } else {
+        const detect::Candidate& candidate = found.front();
+        const bool carve = detect::ShouldCarve(candidate, head, sizeof(head));
+        text = "kind=" + std::string(detect::KindNameAscii(candidate.kind)) +
+               "\toffset=" + std::to_string(candidate.offset) +
+               "\tlength=" + std::to_string(candidate.length) +
+               "\tcarve=" + (carve ? "yes" : "no") + "\n";
+    }
+    if (!out_path.empty()) {
+        std::ofstream output(std::filesystem::path(out_path), std::ios::binary | std::ios::trunc);
+        if (!output) return 3;
+        output.write(text.data(), static_cast<std::streamsize>(text.size()));
+    }
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+        HANDLE console = GetStdHandle(STD_OUTPUT_HANDLE);
+        DWORD written = 0;
+        if (console != nullptr && console != INVALID_HANDLE_VALUE) {
+            WriteFile(console, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+        }
+        FreeConsole();
+    }
+    return found.empty() ? 2 : 0;
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv != nullptr && argc >= 3 && _wcsicmp(argv[1], L"--detect") == 0) {
+        std::wstring out_path;
+        for (int i = 3; i + 1 < argc; ++i) {
+            if (_wcsicmp(argv[i], L"--out") == 0) out_path = argv[i + 1];
+        }
+        const std::wstring target = argv[2];
+        LocalFree(argv);
+        return RunDetectMode(target, out_path);
+    }
+    if (argv != nullptr) LocalFree(argv);
     g_instance = instance;
     EnableDpiAwareness();
     HDC screen_dc = GetDC(nullptr);

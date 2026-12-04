@@ -80,11 +80,132 @@ inline void AddUnique(std::vector<Candidate>& out, const Candidate& candidate) {
     out.push_back(candidate);
 }
 
+inline bool IsPk(const uint8_t* m, uint8_t third, uint8_t fourth) {
+    return m[0] == 'P' && m[1] == 'K' && m[2] == third && m[3] == fourth;
+}
+
+// ZIP64 extra (0x0001) order: uncompressed size, compressed size, local-header
+// offset, then disk number. Each field is present only when the matching
+// 32-bit field was 0xFFFFFFFF / 0xFFFF.
+inline bool Zip64LocalOffset(const uint8_t* extra, size_t extra_len, bool need_uncomp, bool need_comp,
+                             uint64_t& offset_out) {
+    size_t index = 0;
+    while (index + 4 <= extra_len) {
+        const uint16_t id = ReadLe16(extra + index);
+        const uint16_t size = ReadLe16(extra + index + 2);
+        if (index + 4 + size > extra_len) return false;
+        if (id == 0x0001) {
+            size_t cursor = index + 4;
+            const size_t end = index + 4 + size;
+            auto take = [&](uint64_t& value) {
+                if (cursor + 8 > end) return false;
+                value = ReadLe64(extra + cursor);
+                cursor += 8;
+                return true;
+            };
+            uint64_t ignored = 0;
+            if (need_uncomp && !take(ignored)) return false;
+            if (need_comp && !take(ignored)) return false;
+            return take(offset_out);
+        }
+        index += 4u + size;
+    }
+    return false;
+}
+
+template <typename Src>
+bool LocalHeaderMatches(const Src& src, uint64_t pos, uint16_t method, uint16_t flags, uint32_t comp, uint32_t uncomp) {
+    uint8_t header[30];
+    if (!ReadExact(src, pos, header, 30) || !IsPk(header, 0x03, 0x04)) return false;
+    const uint16_t local_flags = ReadLe16(header + 6);
+    const uint16_t local_method = ReadLe16(header + 8);
+    const uint32_t local_comp = ReadLe32(header + 18);
+    const uint32_t local_uncomp = ReadLe32(header + 22);
+    if (local_method != method || local_flags != flags) return false;
+    if ((flags & 0x0008) == 0 && (local_comp != comp || local_uncomp != uncomp)) return false;
+    return true;
+}
+
+struct ZipCdEntry {
+    uint16_t method = 0;
+    uint16_t flags = 0;
+    uint32_t comp = 0;
+    uint32_t uncomp = 0;
+    uint64_t local_offset = 0;
+};
+
+template <typename Src>
+bool ReadZipCdEntry(const Src& src, uint64_t pos, uint64_t cd_limit, ZipCdEntry& entry, uint64_t& next) {
+    uint8_t header[46];
+    if (pos + 46 > cd_limit || !ReadExact(src, pos, header, 46) || !IsPk(header, 0x01, 0x02)) return false;
+    entry.flags = ReadLe16(header + 8);
+    entry.method = ReadLe16(header + 10);
+    entry.comp = ReadLe32(header + 20);
+    entry.uncomp = ReadLe32(header + 24);
+    const uint64_t name_len = ReadLe16(header + 28);
+    const uint64_t extra_len = ReadLe16(header + 30);
+    const uint64_t comment_len = ReadLe16(header + 32);
+    const uint64_t step = 46 + name_len + extra_len + comment_len;
+    if (step < 46 || pos + step > cd_limit) return false;
+    entry.local_offset = ReadLe32(header + 42);
+    const bool need_uncomp = entry.uncomp == 0xFFFFFFFFu;
+    const bool need_comp = entry.comp == 0xFFFFFFFFu;
+    const bool need_offset = entry.local_offset == 0xFFFFFFFFu;
+    if (need_offset || need_uncomp || need_comp) {
+        std::vector<uint8_t> extra(static_cast<size_t>(extra_len));
+        if (extra_len > 0 && !src.read(pos + 46 + name_len, extra.data(), extra.size())) return false;
+        if (need_offset && !Zip64LocalOffset(extra.data(), extra.size(), need_uncomp, need_comp, entry.local_offset)) {
+            return false;
+        }
+    }
+    next = pos + step;
+    return true;
+}
+
+template <typename Src> uint64_t WalkBmff(const Src& src);
+template <typename Src> uint64_t WalkJpeg(const Src& src);
+template <typename Src> uint64_t WalkPng(const Src& src);
+
+template <typename Src>
+bool ScanMatchingLocal(const Src& src, uint64_t cd_phys, const ZipCdEntry& entry, uint64_t& found) {
+    const uint64_t hints[] = {WalkBmff(src), WalkJpeg(src), WalkPng(src)};
+    for (uint64_t hint : hints) {
+        if (hint < cd_phys && LocalHeaderMatches(src, hint, entry.method, entry.flags, entry.comp, entry.uncomp)) {
+            found = hint;
+            return true;
+        }
+    }
+    const uint64_t window = 16ull * 1024ull * 1024ull;
+    const uint64_t begin = cd_phys > window ? cd_phys - window : 0;
+    constexpr size_t kChunk = 1024 * 1024;
+    std::vector<uint8_t> buffer(kChunk + 4);
+    uint64_t pos = begin;
+    uint64_t earliest = cd_phys;
+    bool any = false;
+    while (pos < cd_phys) {
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(kChunk, cd_phys - pos));
+        if (!src.read(pos, buffer.data(), n)) break;
+        for (size_t i = 0; i + 4 <= n; ++i) {
+            if (buffer[i] == 'P' && buffer[i + 1] == 'K' && buffer[i + 2] == 0x03 && buffer[i + 3] == 0x04) {
+                const uint64_t at = pos + i;
+                if (LocalHeaderMatches(src, at, entry.method, entry.flags, entry.comp, entry.uncomp) && at < earliest) {
+                    earliest = at;
+                    any = true;
+                }
+            }
+        }
+        if (n < kChunk) break;
+        pos += kChunk - 3;
+    }
+    if (!any) return false;
+    found = earliest;
+    return true;
+}
+
 template <typename Src>
 bool ValidateZipAtEocd(const Src& src, uint64_t eocd_pos, Candidate& out) {
     uint8_t eocd[22];
-    if (!ReadExact(src, eocd_pos, eocd, 22)) return false;
-    if (!(eocd[0] == 'P' && eocd[1] == 'K' && eocd[2] == 0x05 && eocd[3] == 0x06)) return false;
+    if (!ReadExact(src, eocd_pos, eocd, 22) || !IsPk(eocd, 0x05, 0x06)) return false;
     const uint16_t entries = ReadLe16(eocd + 10);
     uint64_t cd_size = ReadLe32(eocd + 12);
     uint64_t cd_offset = ReadLe32(eocd + 16);
@@ -92,62 +213,84 @@ bool ValidateZipAtEocd(const Src& src, uint64_t eocd_pos, Candidate& out) {
     uint64_t cd_end = eocd_pos;
     if (cd_size == 0xFFFFFFFFull || cd_offset == 0xFFFFFFFFull || entries == 0xFFFF) {
         uint8_t locator[20];
-        if (eocd_pos < 20 || !ReadExact(src, eocd_pos - 20, locator, 20)) return false;
-        if (!(locator[0] == 'P' && locator[1] == 'K' && locator[2] == 0x06 && locator[3] == 0x07)) return false;
+        if (eocd_pos < 20 || !ReadExact(src, eocd_pos - 20, locator, 20) || !IsPk(locator, 0x06, 0x07)) return false;
         const uint64_t z64 = ReadLe64(locator + 8);
         uint8_t zhdr[56];
-        if (!ReadExact(src, z64, zhdr, 56)) return false;
-        if (!(zhdr[0] == 'P' && zhdr[1] == 'K' && zhdr[2] == 0x06 && zhdr[3] == 0x06)) return false;
+        if (!ReadExact(src, z64, zhdr, 56) || !IsPk(zhdr, 0x06, 0x06)) return false;
         cd_size = ReadLe64(zhdr + 40);
         cd_offset = ReadLe64(zhdr + 48);
         cd_end = z64;
     }
     if (cd_size > cd_end) return false;
-    const uint64_t cd_start = cd_end - cd_size;
-    if (cd_start < cd_offset) return false;
-    const uint64_t start = cd_start - cd_offset;
-    if (start >= src.size()) return false;
-    uint8_t magic[4];
-    if (!ReadExact(src, start, magic, 4)) return false;
-    const bool local = magic[0] == 'P' && magic[1] == 'K' && magic[2] == 0x03 && magic[3] == 0x04;
-    const bool empty = magic[0] == 'P' && magic[1] == 'K' && magic[2] == 0x05 && magic[3] == 0x06;
-    if (!local && !empty) return false;
-    if (cd_size > 0) {
-        uint64_t cursor = cd_start;
-        const uint64_t cd_limit = cd_start + cd_size;
-        int parsed = 0;
-        while (cursor + 46 <= cd_limit && parsed < 64) {
-            uint8_t hdr[46];
-            if (!ReadExact(src, cursor, hdr, 46)) return false;
-            if (!(hdr[0] == 'P' && hdr[1] == 'K' && hdr[2] == 0x01 && hdr[3] == 0x02)) return false;
-            const uint64_t name_len = ReadLe16(hdr + 28);
-            const uint64_t extra_len = ReadLe16(hdr + 30);
-            const uint64_t com_len = ReadLe16(hdr + 32);
-            const uint64_t step = 46 + name_len + extra_len + com_len;
-            if (step < 46 || cursor + step > cd_limit) return false;
-            if (parsed == 0 && local) {
-                const uint64_t local_rel = ReadLe32(hdr + 42);
-                uint8_t local_magic[4];
-                if (local_rel != 0xFFFFFFFFu) {
-                    if (start + local_rel + 4 > src.size()) return false;
-                    if (!ReadExact(src, start + local_rel, local_magic, 4)) return false;
-                    if (!(local_magic[0] == 'P' && local_magic[1] == 'K' && local_magic[2] == 0x03 && local_magic[3] == 0x04)) {
-                        return false;
-                    }
-                }
-            }
-            cursor += step;
-            ++parsed;
-        }
-        if (parsed == 0) return false;
-    }
+    const uint64_t cd_phys = cd_end - cd_size;
     const uint64_t zip_end = eocd_pos + 22u + comment;
-    if (zip_end < start || zip_end > src.size()) return false;
-    out.kind = Kind::Zip;
-    out.offset = start;
-    out.length = zip_end - start;
-    out.score = 100 + (start > 0 ? 20 : 0);
-    return true;
+    if (zip_end > src.size()) return false;
+
+    std::vector<ZipCdEntry> records;
+    uint64_t cursor = cd_phys;
+    const uint64_t cd_limit = cd_phys + cd_size;
+    while (records.size() < 32 && cursor + 46 <= cd_limit) {
+        ZipCdEntry entry;
+        uint64_t next = 0;
+        if (!ReadZipCdEntry(src, cursor, cd_limit, entry, next)) break;
+        records.push_back(entry);
+        cursor = next;
+    }
+    if (cd_size > 0 && records.empty()) return false;
+
+    auto finish = [&](uint64_t start) {
+        if (start >= zip_end) return false;
+        out.kind = Kind::Zip;
+        out.offset = start;
+        out.length = zip_end - start;
+        out.score = 100 + (start > 0 ? 20 : 0);
+        return true;
+    };
+
+    if (records.empty()) {
+        uint8_t magic[4];
+        if (cd_offset <= cd_phys && ReadExact(src, cd_phys - cd_offset, magic, 4) && IsPk(magic, 0x05, 0x06)) {
+            return finish(cd_phys - cd_offset);
+        }
+        return false;
+    }
+
+    bool relative_ok = false;
+    uint64_t relative_start = 0;
+    if (cd_offset <= cd_phys) {
+        relative_start = cd_phys - cd_offset;
+        relative_ok = true;
+        uint8_t magic[4];
+        if (!ReadExact(src, relative_start, magic, 4) || !IsPk(magic, 0x03, 0x04)) relative_ok = false;
+        for (const auto& entry : records) {
+            if (entry.local_offset > src.size() || relative_start > src.size() - entry.local_offset ||
+                !LocalHeaderMatches(src, relative_start + entry.local_offset, entry.method, entry.flags, entry.comp, entry.uncomp)) {
+                relative_ok = false;
+                break;
+            }
+        }
+    }
+
+    bool absolute_ok = true;
+    uint64_t absolute_start = src.size();
+    for (const auto& entry : records) {
+        if (!LocalHeaderMatches(src, entry.local_offset, entry.method, entry.flags, entry.comp, entry.uncomp)) {
+            absolute_ok = false;
+            break;
+        }
+        if (entry.local_offset < absolute_start) absolute_start = entry.local_offset;
+    }
+    if (records.empty()) absolute_ok = false;
+
+    // Relative offsets are used only when the computed start is itself a local header.
+    // Host-relative offsets (SFX / zip -A) make that value 0, i.e. the container, so
+    // the central-directory local-header fields are then read as host-absolute.
+    if (relative_ok) return finish(relative_start);
+    if (absolute_ok && absolute_start < cd_phys) return finish(absolute_start);
+
+    uint64_t scanned = 0;
+    if (ScanMatchingLocal(src, cd_phys, records.front(), scanned)) return finish(scanned);
+    return false;
 }
 
 template <typename Src>
@@ -736,6 +879,33 @@ inline VolumePlan PlanVolumes(const std::vector<std::wstring>& names, const std:
         }
     }
     return plan;
+}
+
+inline bool SignatureMatches(Kind kind, const uint8_t* data, size_t n) {
+    if (data == nullptr || n < 4) return false;
+    switch (kind) {
+        case Kind::Zip:
+            return data[0] == 'P' && data[1] == 'K' &&
+                   ((data[2] == 0x03 && data[3] == 0x04) || (data[2] == 0x05 && data[3] == 0x06));
+        case Kind::SevenZip:
+            return n >= 6 && data[0] == 0x37 && data[1] == 0x7A && data[2] == 0xBC &&
+                   data[3] == 0xAF && data[4] == 0x27 && data[5] == 0x1C;
+        case Kind::Rar:
+            return n >= 7 && data[0] == 'R' && data[1] == 'a' && data[2] == 'r' && data[3] == '!';
+        case Kind::Lz4:
+            return data[0] == 0x04 && data[1] == 0x22 && data[2] == 0x4D && data[3] == 0x18;
+        default:
+            return false;
+    }
+}
+
+// Carve whenever the payload does not begin at the first byte, and also when a
+// candidate claims offset 0 but the host file does not start with that format.
+// A media container must never be handed to the extractor uncut.
+inline bool ShouldCarve(const Candidate& candidate, const uint8_t* head, size_t head_len) {
+    if (candidate.kind == Kind::None) return false;
+    if (candidate.offset > 0) return true;
+    return !SignatureMatches(candidate.kind, head, head_len);
 }
 
 inline const char* KindNameAscii(Kind kind) {

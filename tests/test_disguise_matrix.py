@@ -230,6 +230,64 @@ def main():
         open_text = "ERROR: Cannot open archive (0xa0000058)\n"
         results.append(("open-not-password", classify(open_text), classify(open_text) == "open-format"))
 
+        def rewrite_absolute(blob, prefix_len):
+            data = bytearray(blob)
+            eocd = data.rfind(b"PK\x05\x06")
+            cd_off = int.from_bytes(data[eocd + 16:eocd + 20], "little")
+            cd_size = int.from_bytes(data[eocd + 12:eocd + 16], "little")
+            data[eocd + 16:eocd + 20] = (cd_off + prefix_len).to_bytes(4, "little")
+            pos = cd_off
+            end = cd_off + cd_size
+            while pos + 46 <= end and data[pos:pos + 4] == b"PK\x01\x02":
+                local = int.from_bytes(data[pos + 42:pos + 46], "little")
+                data[pos + 42:pos + 46] = (local + prefix_len).to_bytes(4, "little")
+                name_len = int.from_bytes(data[pos + 28:pos + 30], "little")
+                extra_len = int.from_bytes(data[pos + 30:pos + 32], "little")
+                comment_len = int.from_bytes(data[pos + 32:pos + 34], "little")
+                pos += 46 + name_len + extra_len + comment_len
+            return bytes(data)
+
+        for shell_name in ("mp4", "jpeg", "png"):
+            prefix = shell_bytes[shell_name]
+            for archive_name in ("stored-zip", "aes-zip", "zipcrypto"):
+                payload, kind, password = archives[archive_name]
+                wrapped = root / f"abs-{shell_name}-{archive_name}.bin"
+                wrapped.write_bytes(prefix + rewrite_absolute(payload, len(prefix)))
+                found = detect(wrapped)
+                text = run([str(TOOL), str(wrapped)], check=False).stdout.decode("utf-8", "replace")
+                ok = bool(found) and found[0][0] == kind and found[0][1] == len(prefix) and "carve=yes" in text
+                if ok:
+                    _k, _o, extracted, _out = carve_test(wrapped, root, password)
+                    ok = extracted
+                results.append((f"absolute-{shell_name}+{archive_name}", kind if ok else "miss", ok))
+
+        inner = root / "inner-note.txt"
+        inner.write_text("inner-ok\n", encoding="utf-8")
+        inner_zip = root / "inner-stored.zip"
+        with zipfile.ZipFile(inner_zip, "w", compression=zipfile.ZIP_STORED) as archive:
+            archive.write(inner, "inner-note.txt")
+        disguised_inner = root / "hidden.bin"
+        disguised_inner.write_bytes(shell_bytes["png"] + inner_zip.read_bytes())
+        outer_zip = root / "outer-abs.zip"
+        run([SEVEN, "a", "-y", "-bd", "-tzip", "-mem=AES256", "-pouter", str(outer_zip), str(disguised_inner)])
+        two = root / "two-layer.mp4"
+        two.write_bytes(shell_bytes["mp4"] + rewrite_absolute(outer_zip.read_bytes(), len(shell_bytes["mp4"])))
+        found = detect(two)
+        layer_ok = bool(found) and found[0][1] == len(shell_bytes["mp4"])
+        if layer_ok:
+            payload = two.read_bytes()[found[0][1]:found[0][1] + found[0][2]]
+            carved = root / "two-carved.zip"
+            carved.write_bytes(payload)
+            extracted_dir = root / "two-out"
+            extracted_dir.mkdir()
+            completed = run([SEVEN, "x", "-y", "-bd", "-pouter", f"-o{extracted_dir}", str(carved)], check=False)
+            layer_ok = completed.returncode == 0
+            if layer_ok:
+                inner_file = next(extracted_dir.rglob("hidden.bin"))
+                inner_found = detect(inner_file)
+                layer_ok = bool(inner_found) and inner_found[0][0] == "ZIP" and inner_found[0][1] == len(shell_bytes["png"])
+        results.append(("absolute-two-layer", "inner-disguised", layer_ok))
+
     failed = [item for item in results if not item[2]]
     for name, detail, ok in results:
         print(f"{'PASS' if ok else 'FAIL'}  {name}  {detail}")
