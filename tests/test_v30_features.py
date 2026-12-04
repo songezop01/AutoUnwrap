@@ -26,7 +26,9 @@ assert "if (DetectArchive(requested) == ArchiveKind::Unknown) return requested;"
 assert "g_disguise_rules" in source
 assert "偽裝檔名規則" in source
 
-# Do not turn arbitrary unknown files into archives.
-assert "if (!explicit_archive && !disguised_archive && !filename_archive_hint) return ArchiveKind::Unknown;" in source
+# Format comes from content. A saved disguise rule is only a hint on top of that.
+assert "DetectCandidates" in source
+assert "內容辨識" in source
+assert "偽裝檔名規則符合，改以檔案內容確認是否為壓縮檔。" in source
 
 print("PASS: v3.0 responsive UI, persistent settings, conservative disguise rules")
