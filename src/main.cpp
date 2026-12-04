@@ -18,6 +18,7 @@
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <queue>
@@ -25,6 +26,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "password_candidates.h"
+#include "archive_detect.h"
+#include "engine_status.h"
 
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "comdlg32.lib")
@@ -39,8 +44,8 @@ static constexpr UINT WM_APP_DONE = WM_APP + 2;
 static constexpr UINT WM_APP_FIRST_RUN = WM_APP + 3;
 static constexpr UINT WM_APP_STATUS = WM_APP + 4;
 static constexpr UINT WM_APP_REQUEST_PASSWORD = WM_APP + 5;
-static constexpr int MAX_LAYERS = 5;
-static constexpr wchar_t APP_VERSION[] = L"3.0.4-settings-delete-fix";
+static constexpr int MAX_LAYERS = 8;
+static constexpr wchar_t APP_VERSION[] = L"3.1.1";
 
 static constexpr int ID_LOG = 1001;
 static constexpr int ID_PASSWORDS = 1002;
@@ -1096,26 +1101,6 @@ static bool ShowOutputDialog(HWND owner) {
     return false;
 }
 
-static std::wstring QuoteArg(const std::wstring& arg) {
-    std::wstring result = L"\"";
-    size_t backslashes = 0;
-    for (wchar_t ch : arg) {
-        if (ch == L'\\') ++backslashes;
-        else if (ch == L'\"') {
-            result.append(backslashes * 2 + 1, L'\\');
-            result.push_back(L'\"');
-            backslashes = 0;
-        } else {
-            result.append(backslashes, L'\\');
-            result.push_back(ch);
-            backslashes = 0;
-        }
-    }
-    result.append(backslashes * 2, L'\\');
-    result.push_back(L'\"');
-    return result;
-}
-
 static bool IsBandizip(const fs::path& engine) {
     const std::wstring name = Lower(engine.filename().wstring());
     return name == L"bz.exe" || name == L"bandizip.exe" || name.find(L"bandizip") != std::wstring::npos;
@@ -1186,6 +1171,10 @@ struct ProcessRunResult {
     bool saw_password_hint = false;
     bool saw_crc_failure = false;
     bool saw_explicit_error = false;
+    bool saw_open_failure = false;
+    bool saw_missing_volume = false;
+    bool saw_disk_error = false;
+    EngineFlags engine_flags;
     DWORD exit_code = ERROR_PROCESS_ABORTED;
     uintmax_t output_bytes = 0;
     ULONGLONG elapsed_ms = 0;
@@ -1269,7 +1258,7 @@ static std::wstring FormatBytes(uintmax_t bytes) {
 }
 
 static ProcessRunResult RunProcess(const std::wstring& command, const fs::path& activity_directory,
-                                   const std::wstring& status_label) {
+                                   const std::wstring& status_label, uintmax_t activity_limit = 0) {
     constexpr ULONGLONG IDLE_WARNING_MS = 10ULL * 60ULL * 1000ULL;
     constexpr ULONGLONG IDLE_TIMEOUT_MS = 30ULL * 60ULL * 1000ULL;
     constexpr ULONGLONG HARD_TIMEOUT_MS = 24ULL * 60ULL * 60ULL * 1000ULL;
@@ -1312,6 +1301,7 @@ static ProcessRunResult RunProcess(const std::wstring& command, const fs::path& 
     size_t last_file_count = 0;
     uintmax_t last_file_bytes = 0;
     std::string output;
+    std::string carry;
     const fs::path raw_output_path = NewProcessOutputFile();
     std::ofstream raw_output(raw_output_path, std::ios::binary | std::ios::trunc);
     WriteDiagnostic(L"PROCESS_START", status_label + L"；raw_output=" + raw_output_path.wstring());
@@ -1321,14 +1311,16 @@ static ProcessRunResult RunProcess(const std::wstring& command, const fs::path& 
         if (raw_output) raw_output.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
         result.output_bytes += amount;
         output.append(chunk);
-        result.saw_password_hint = result.saw_password_hint ||
-            ContainsInsensitiveAscii(chunk, "invalid password") || ContainsInsensitiveAscii(chunk, "wrong password");
-        result.saw_crc_failure = result.saw_crc_failure ||
-            ContainsInsensitiveAscii(chunk, "crc failed") || ContainsInsensitiveAscii(chunk, "checksum failed") ||
-            ContainsInsensitiveAscii(chunk, "crc error");
-        result.saw_explicit_error = result.saw_explicit_error ||
-            ContainsInsensitiveAscii(chunk, "error:") || ContainsInsensitiveAscii(chunk, "can't open") ||
-            ContainsInsensitiveAscii(chunk, "cannot open") || ContainsInsensitiveAscii(chunk, "not an archive");
+        std::string window = carry + chunk;
+        if (window.size() > 96) carry = window.substr(window.size() - 96);
+        else carry = window;
+        AccumulateEngineFlags(result.engine_flags, window);
+        result.saw_password_hint = result.engine_flags.password_hint;
+        result.saw_crc_failure = result.engine_flags.crc_failure;
+        result.saw_open_failure = result.engine_flags.open_phrase;
+        result.saw_missing_volume = result.engine_flags.missing_volume;
+        result.saw_disk_error = result.engine_flags.disk_io;
+        result.saw_explicit_error = result.engine_flags.explicit_error;
         if (output.size() > 12000) output.erase(0, output.size() - 12000);
     };
     char buffer[8192];
@@ -1351,6 +1343,12 @@ static ProcessRunResult RunProcess(const std::wstring& command, const fs::path& 
             last_file_count = file_count;
             last_file_bytes = file_bytes;
             last_scan = now;
+            if (activity_limit > 0 && file_bytes > activity_limit) {
+                result.saw_disk_error = true;
+                TerminateProcess(process.hProcess, ERROR_DISK_FULL);
+                WaitForSingleObject(process.hProcess, 5000);
+                break;
+            }
         }
                 if (now - last_report >= 1000) {
             const std::wstring progress = LatestPercent(output);
@@ -1413,7 +1411,9 @@ static bool IsExplicitArchiveExtension(const std::wstring& ext) {
 static bool IsDisguisedArchiveExtension(const std::wstring& ext) {
     return ext.empty() || ext == L".jpg" || ext == L".jpeg" || ext == L".png" || ext == L".gif" ||
            ext == L".bmp" || ext == L".webp" || ext == L".lz4" || ext == L".dat" || ext == L".img" ||
-           ext == L".tmp";
+           ext == L".tmp" || ext == L".mp4" || ext == L".m4v" || ext == L".mov" || ext == L".mkv" ||
+           ext == L".avi" || ext == L".wmv" || ext == L".webm" || ext == L".wav" || ext == L".mp3" ||
+           ext == L".pdf" || ext == L".exe";
 }
 
 static bool ShouldDeepScanArchive(const fs::path& path) {
@@ -1469,47 +1469,27 @@ static std::wstring StripArchiveSuffixDecoration(const std::wstring& name, std::
     return name.substr(0, best + best_suffix.size());
 }
 
-static ArchiveKind DetectArchive(const fs::path& path) {
-    std::error_code ec;
-    if (!fs::is_regular_file(path, ec)) return ArchiveKind::Unknown;
-    std::ifstream input(path, std::ios::binary);
-    if (!input) return ArchiveKind::Unknown;
-    std::wstring decorated_rule;
-    const std::wstring decorated_name = StripConfiguredDisguiseText(path.filename().wstring(), decorated_rule);
-    const std::wstring suffix_name = StripArchiveSuffixDecoration(path.filename().wstring(), decorated_rule);
-    const bool filename_archive_hint = HasSupportedArchiveSuffix(decorated_name) || HasSupportedArchiveSuffix(suffix_name);
-    const size_t scan_limit = (ShouldDeepScanArchive(path) || filename_archive_hint) ? 1024 * 1024 : 64 * 1024;
-    std::vector<unsigned char> bytes(scan_limit);
-    input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    const size_t n = static_cast<size_t>(input.gcount());
-    auto match_at = [&, n](size_t offset, std::initializer_list<unsigned char> signature) {
-        if (offset + signature.size() > n) return false;
-        size_t index = 0;
-        for (const unsigned char value : signature) if (bytes[offset + index++] != value) return false;
-        return true;
-    };
-    // 真實壓縮檔通常由標頭開始；只有可疑偽裝副檔名才允許在前綴區尋找自解壓／非標準標頭。
-    const std::wstring ext = Lower(path.extension().wstring());
-    const bool explicit_archive = IsExplicitArchiveExtension(ext);
-    const bool disguised_archive = IsDisguisedArchiveExtension(ext);
-    if (!explicit_archive && !disguised_archive && !filename_archive_hint) return ArchiveKind::Unknown;
-    const auto detect_at = [&](size_t offset) -> ArchiveKind {
-        if (match_at(offset, {0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C})) return ArchiveKind::SevenZip;
-        if (match_at(offset, {'R', 'a', 'r', '!', 0x1A, 0x07, 0x00}) ||
-            match_at(offset, {'R', 'a', 'r', '!', 0x1A, 0x07, 0x01})) return ArchiveKind::Rar;
-        if (match_at(offset, {0x04, 0x22, 0x4D, 0x18})) return ArchiveKind::Lz4;
-        if (match_at(offset, {'P', 'K', 0x03, 0x04}) || match_at(offset, {'P', 'K', 0x05, 0x06}) ||
-            match_at(offset, {'P', 'K', 0x07, 0x08})) return ArchiveKind::Zip;
-        return ArchiveKind::Unknown;
-    };
-    const ArchiveKind at_start = detect_at(0);
-    if (at_start != ArchiveKind::Unknown) return at_start;
-    if (!ShouldDeepScanArchive(path) && !filename_archive_hint) return ArchiveKind::Unknown;
-    for (size_t offset = 1; offset < n; ++offset) {
-        const ArchiveKind found = detect_at(offset);
-        if (found != ArchiveKind::Unknown) return found;
+static ArchiveKind FromDetectKind(detect::Kind kind) {
+    switch (kind) {
+        case detect::Kind::Zip: return ArchiveKind::Zip;
+        case detect::Kind::SevenZip: return ArchiveKind::SevenZip;
+        case detect::Kind::Rar: return ArchiveKind::Rar;
+        case detect::Kind::Lz4: return ArchiveKind::Lz4;
+        default: return ArchiveKind::Unknown;
     }
-    return ArchiveKind::Unknown;
+}
+
+static std::vector<detect::Candidate> DetectCandidates(const fs::path& path) {
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec)) return {};
+    return detect::FindArchivesInFile(path);
+}
+
+static ArchiveKind DetectArchive(const fs::path& path) {
+    // 副檔名只當提示。真正的格式由檔頭、檔尾與容器結尾的結構檢查決定。
+    const auto found = DetectCandidates(path);
+    if (found.empty()) return ArchiveKind::Unknown;
+    return FromDetectKind(found.front().kind);
 }
 
 static std::wstring ExtensionFor(ArchiveKind kind) {
@@ -1549,7 +1529,24 @@ struct ArchiveGroup {
     ArchiveKind kind = ArchiveKind::Unknown;
     std::vector<fs::path> parts;
     bool segmented = false;
+    uint64_t payload_offset = 0;
+    uint64_t payload_length = 0;
+    std::vector<detect::Candidate> candidates;
+    std::vector<std::wstring> missing_volumes;
 };
+
+static void ApplyDetection(ArchiveGroup& group, const fs::path& file) {
+    group.candidates = DetectCandidates(file);
+    if (group.candidates.empty()) {
+        group.kind = ArchiveKind::Unknown;
+        group.payload_offset = 0;
+        group.payload_length = 0;
+        return;
+    }
+    group.kind = FromDetectKind(group.candidates.front().kind);
+    group.payload_offset = group.candidates.front().offset;
+    group.payload_length = group.candidates.front().length;
+}
 
 static fs::path NormalizeDisguisedArchiveName(const fs::path& requested) {
     if (!fs::is_regular_file(requested)) return requested;
@@ -1606,8 +1603,27 @@ static ArchiveGroup ResolveArchiveGroup(const fs::path& requested) {
     const std::wstring name = repaired.filename().wstring();
     const std::wstring lower_name = Lower(name);
     group.primary = repaired;
-    group.kind = DetectArchive(repaired);
+    ApplyDetection(group, repaired);
     group.parts.push_back(repaired);
+    {
+        std::vector<std::wstring> sibling_names;
+        std::error_code list_ec;
+        const fs::path folder = repaired.parent_path().empty() ? fs::path(L".") : repaired.parent_path();
+        for (fs::directory_iterator it(folder, fs::directory_options::skip_permission_denied, list_ec), end; it != end; it.increment(list_ec)) {
+            if (list_ec || !it->is_regular_file(list_ec)) continue;
+            sibling_names.push_back(it->path().filename().wstring());
+        }
+        const detect::VolumePlan volumes = detect::PlanVolumes(sibling_names, repaired.filename().wstring());
+        if (volumes.segmented && !volumes.parts.empty()) {
+            group.primary = folder / volumes.primary;
+            group.parts.clear();
+            for (const auto& name : volumes.parts) group.parts.push_back(folder / name);
+            group.segmented = true;
+            group.missing_volumes = volumes.missing;
+            ApplyDetection(group, group.primary);
+            return group;
+        }
+    }
 
     const size_t dot = lower_name.find_last_of(L'.');
     if (dot != std::wstring::npos) {
@@ -1695,7 +1711,6 @@ static ArchiveGroup ResolveArchiveGroup(const fs::path& requested) {
     }
 
     if (lower_name.size() >= 4 && EndsWithInsensitive(lower_name, L".rar")) {
-        group.kind = group.kind == ArchiveKind::Unknown ? ArchiveKind::Rar : group.kind;
         const std::wstring prefix = name.substr(0, name.size() - 4);
         const fs::path first_legacy = repaired.parent_path() / (prefix + L".rar");
         bool has_legacy_parts = false;
@@ -1713,7 +1728,7 @@ static ArchiveGroup ResolveArchiveGroup(const fs::path& requested) {
         if (has_legacy_parts) {
             group.primary = first_legacy;
             group.segmented = true;
-            group.kind = ArchiveKind::Rar;
+            if (group.kind == ArchiveKind::Unknown) group.kind = ArchiveKind::Rar;
             return group;
         }
     }
@@ -1896,15 +1911,21 @@ static std::wstring BuildCommand(const fs::path& engine, const wchar_t* action,
 }
 
 static std::vector<std::wstring> PasswordCandidates(const std::wstring& one_time) {
-    std::vector<std::wstring> candidates;
-    auto add = [&candidates](const std::wstring& value) {
-        if (std::find(candidates.begin(), candidates.end(), value) == candidates.end()) candidates.push_back(value);
-    };
-    if (!one_time.empty()) add(one_time);
     std::lock_guard<std::mutex> lock(g_password_mutex);
-    for (const auto& password : g_passwords) add(password);
-    add(L"");
-    return candidates;
+    return BuildPasswordCandidates(one_time, g_passwords);
+}
+
+static void PromoteSuccessfulPassword(std::vector<std::wstring>& passwords, const std::wstring& succeeded) {
+    const auto it = std::find(passwords.begin(), passwords.end(), succeeded);
+    const size_t from_index = it == passwords.end()
+        ? passwords.size()
+        : static_cast<size_t>(std::distance(passwords.begin(), it));
+    if (from_index == 0 && !passwords.empty() && passwords.front() == succeeded) return;
+    PromotePassword(passwords, succeeded);
+    WriteDiagnostic(L"PASSWORD_PROMOTE",
+                    L"length=" + std::to_wstring(succeeded.size()) +
+                    L"；from_index=" + std::to_wstring(from_index) +
+                    L"；to_index=0");
 }
 
 struct ExtractionResult {
@@ -1914,77 +1935,225 @@ struct ExtractionResult {
     std::wstring password;
 };
 
+static void RemoveTempPath(const fs::path& path) {
+    if (path.empty()) return;
+    std::error_code ec;
+    SetFileAttributesW(path.wstring().c_str(), FILE_ATTRIBUTE_NORMAL);
+    fs::remove(path, ec);
+}
+
+static fs::path CarvePayload(const fs::path& source, uint64_t offset, uint64_t length, ArchiveKind kind, const fs::path& directory) {
+    std::error_code ec;
+    const uintmax_t file_size = fs::file_size(source, ec);
+    if (ec || offset > file_size) return {};
+    if (length == 0 || offset + length > file_size) length = static_cast<uint64_t>(file_size - offset);
+    fs::create_directories(directory, ec);
+    fs::path target = directory / (L"payload_" + std::to_wstring(offset) + ExtensionFor(kind));
+    std::ifstream input(source, std::ios::binary);
+    std::ofstream output(target, std::ios::binary | std::ios::trunc);
+    if (!input || !output) return {};
+    input.seekg(static_cast<std::streamoff>(offset));
+    std::vector<char> buffer(1024 * 1024);
+    uint64_t left = length;
+    while (left > 0 && input && output) {
+        const std::streamsize ask = static_cast<std::streamsize>(std::min<uint64_t>(buffer.size(), left));
+        input.read(buffer.data(), ask);
+        const std::streamsize got = input.gcount();
+        if (got <= 0) break;
+        output.write(buffer.data(), got);
+        left -= static_cast<uint64_t>(got);
+    }
+    output.close();
+    return target;
+}
+
+static uint64_t FingerprintFile(const fs::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) return 0;
+    uint64_t hash = 14695981039346656037ull;
+    auto mix = [&hash](unsigned char byte) {
+        hash ^= byte;
+        hash *= 1099511628211ull;
+    };
+    std::error_code ec;
+    const uintmax_t size = fs::file_size(path, ec);
+    for (int i = 0; i < 8; ++i) mix(static_cast<unsigned char>((static_cast<uint64_t>(size) >> (8 * i)) & 0xFF));
+    std::vector<char> buffer(64 * 1024);
+    input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+    for (std::streamsize i = 0; i < input.gcount(); ++i) mix(static_cast<unsigned char>(buffer[static_cast<size_t>(i)]));
+    if (!ec && size > buffer.size()) {
+        input.clear();
+        input.seekg(static_cast<std::streamoff>(size - buffer.size()));
+        input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        for (std::streamsize i = 0; i < input.gcount(); ++i) mix(static_cast<unsigned char>(buffer[static_cast<size_t>(i)]));
+    }
+    return hash == 0 ? 1 : hash;
+}
+
 static ExtractionResult TestAndExtract(const ArchiveGroup& group, const fs::path& destination,
                                        const std::vector<std::wstring>& passwords, const fs::path& engine, int depth) {
     ExtractionResult result;
-    const fs::path archive = group.primary;
-    for (size_t i = 0; i < passwords.size(); ++i) {
-        if (g_cancel_requested.load()) break;
-        const fs::path attempt = CreateAttemptDirectory(destination, depth, i + 1);
-        const std::wstring label = L"第 " + std::to_wstring(depth + 1) + L" 層／密碼 " + std::to_wstring(i + 1);
-        const std::wstring extract_command = BuildCommand(engine, L"x", archive, attempt, passwords[i]);
-        WriteDiagnostic(L"EXTRACT_ATTEMPT", label + L"；engine=" + engine.wstring() + L"；archive=" + archive.wstring() +
-                        L"；password_length=" + std::to_wstring(passwords[i].size()) +
-                        L"；password_value=REDACTED；temporary=" + attempt.wstring());
-        AppendLog(label + L"：開始直接解壓至隱藏暫存區。");
-        FlashWorkWindow();
-        PostStatus(label + L"：解壓工具執行中");
-        const ProcessRunResult run = RunProcess(extract_command, attempt, label);
-        const bool has_entries = HasAnyEntry(attempt);
-        const bool warning_only = run.exit_code == 1 && has_entries && !run.saw_explicit_error;
-        const bool partial_success = run.exit_code == 2 && has_entries && !run.saw_invalid_password;
-        const bool extraction_ok = run.launched && !run.timed_out && !run.cancelled &&
-                                   (run.exit_code == 0 || warning_only || partial_success) && has_entries;
-        WriteDiagnostic(L"PROCESS_RESULT", label + L"；exit_code=" + std::to_wstring(run.exit_code) +
-                        L"；elapsed=" + FormatElapsed(run.elapsed_ms) + L"；output_bytes=" + FormatBytes(run.output_bytes) +
-                        L"；entries=" + (has_entries ? L"yes" : L"no") +
-                        L"；password_hint=" + (run.saw_password_hint ? L"yes" : L"no") +
-                        L"；invalid_password=" + (run.saw_invalid_password ? L"yes" : L"no") +
-                        L"；crc_failure=" + (run.saw_crc_failure ? L"yes" : L"no") +
-                        L"；explicit_error=" + (run.saw_explicit_error ? L"yes" : L"no") +
-                        L"；partial_success=" + (partial_success ? L"yes" : L"no"));
-        if (extraction_ok) {
-            if (!MoveTree(attempt, destination, result.changed_files)) {
-                AppendLog(L"解壓成功但無法將結果移入輸出資料夾：" + archive.filename().wstring());
-                std::error_code cleanup_ec;
+    std::vector<detect::Candidate> candidates = DetectCandidates(group.primary);
+    if (candidates.empty()) candidates = group.candidates;
+    if (candidates.empty() && group.kind != ArchiveKind::Unknown) {
+        detect::Candidate fallback;
+        fallback.kind = group.kind == ArchiveKind::Zip ? detect::Kind::Zip :
+                        group.kind == ArchiveKind::SevenZip ? detect::Kind::SevenZip :
+                        group.kind == ArchiveKind::Rar ? detect::Kind::Rar : detect::Kind::Lz4;
+        fallback.offset = group.payload_offset;
+        fallback.length = group.payload_length;
+        fallback.score = 1;
+        candidates.push_back(fallback);
+    }
+    std::error_code size_ec;
+    const uintmax_t archive_bytes = fs::file_size(group.primary, size_ec);
+    uintmax_t activity_limit = archive_bytes > 0 ? archive_bytes * 80 : 64ull * 1024ull * 1024ull;
+    if (activity_limit < 64ull * 1024ull * 1024ull) activity_limit = 64ull * 1024ull * 1024ull;
+    if (activity_limit > 8ull * 1024ull * 1024ull * 1024ull) activity_limit = 8ull * 1024ull * 1024ull * 1024ull;
+    ULARGE_INTEGER free_bytes{};
+    if (GetDiskFreeSpaceExW(destination.c_str(), &free_bytes, nullptr, nullptr) && free_bytes.QuadPart > 8ull * 1024ull * 1024ull) {
+        const uintmax_t usable = static_cast<uintmax_t>(free_bytes.QuadPart - 8ull * 1024ull * 1024ull);
+        if (usable < activity_limit) activity_limit = usable;
+    }
+    bool saw_open = false;
+    bool saw_password = false;
+    bool saw_volume = false;
+    bool saw_disk = false;
+    for (size_t candidate_index = 0; candidate_index < candidates.size() && !result.success; ++candidate_index) {
+        if (saw_password || saw_volume || saw_disk || g_cancel_requested.load()) break;
+        const detect::Candidate& candidate = candidates[candidate_index];
+        const ArchiveKind kind = FromDetectKind(candidate.kind);
+        uint8_t head[8] = {};
+        {
+            std::ifstream head_input(group.primary, std::ios::binary);
+            if (head_input) head_input.read(reinterpret_cast<char*>(head), sizeof(head));
+        }
+        const bool signature_at_start = detect::SignatureMatches(candidate.kind, head, sizeof(head));
+        if (candidate.offset == 0 && !signature_at_start) {
+            saw_open = true;
+            AppendLog(L"檔頭不是這個壓縮格式的簽章，不會把整個檔案交給解壓工具。");
+            continue;
+        }
+        const bool carve = detect::ShouldCarve(candidate, head, sizeof(head)) ||
+                           (candidate.length > 0 && archive_bytes > candidate.offset + candidate.length);
+        fs::path carved;
+        fs::path archive = group.primary;
+        if (carve) {
+            carved = CarvePayload(group.primary, candidate.offset, candidate.length, kind, destination);
+            if (carved.empty()) {
+                saw_open = true;
+                AppendLog(L"無法擷取偏移 " + std::to_wstring(candidate.offset) + L" 的內嵌壓縮檔。");
+                continue;
+            }
+            archive = carved;
+            AppendLog(L"偵測到內嵌" + KindName(kind) + L"，偏移 " + std::to_wstring(candidate.offset) +
+                      L"，已擷取暫存檔再交給解壓工具。");
+            WriteDiagnostic(L"EMBED", L"kind=" + KindName(kind) + L"；offset=" + std::to_wstring(candidate.offset) +
+                            L"；length=" + std::to_wstring(candidate.length) + L"；engine=" + engine.wstring());
+        }
+        bool candidate_open_failure = false;
+        for (size_t i = 0; i < passwords.size(); ++i) {
+            if (g_cancel_requested.load()) break;
+            const fs::path attempt = CreateAttemptDirectory(destination, depth, candidate_index * 1000 + i + 1);
+            const std::wstring label = L"第 " + std::to_wstring(depth + 1) + L" 層／密碼 " + std::to_wstring(i + 1);
+            const std::wstring extract_command = BuildCommand(engine, L"x", archive, attempt, passwords[i]);
+            WriteDiagnostic(L"EXTRACT_ATTEMPT", label + L"；engine=" + engine.wstring() + L"；archive=" + archive.wstring() +
+                            L"；offset=" + std::to_wstring(candidate.offset) +
+                            L"；password_length=" + std::to_wstring(passwords[i].size()) +
+                            L"；password_value=REDACTED；temporary=" + attempt.wstring());
+            AppendLog(label + L"：開始直接解壓至隱藏暫存區。");
+            FlashWorkWindow();
+            PostStatus(label + L"：解壓工具執行中");
+            ProcessRunResult run = RunProcess(extract_command, attempt, label, activity_limit);
+            const bool has_entries = HasAnyEntry(attempt);
+            if (run.saw_crc_failure && run.saw_password_hint && !has_entries) run.saw_crc_failure = false;
+            run.saw_invalid_password = run.saw_password_hint && !run.saw_crc_failure;
+            const bool warning_only = run.exit_code == 1 && has_entries && !run.saw_explicit_error;
+            const bool partial_success = run.exit_code == 2 && has_entries && !run.saw_invalid_password;
+            const EngineVerdict verdict = DecideEngineVerdict(run.engine_flags, has_entries);
+            const bool blocked = verdict == EngineVerdict::OpenFormat || verdict == EngineVerdict::DiskIo ||
+                                 verdict == EngineVerdict::MissingVolume;
+            const bool extraction_ok = run.launched && !run.timed_out && !run.cancelled && !run.saw_disk_error &&
+                                       !blocked && (run.exit_code == 0 || warning_only || partial_success) && has_entries;
+            WriteDiagnostic(L"PROCESS_RESULT", label + L"；exit_code=" + std::to_wstring(run.exit_code) +
+                            L"；elapsed=" + FormatElapsed(run.elapsed_ms) + L"；output_bytes=" + FormatBytes(run.output_bytes) +
+                            L"；entries=" + (has_entries ? L"yes" : L"no") +
+                            L"；password_hint=" + (run.saw_password_hint ? L"yes" : L"no") +
+                            L"；invalid_password=" + (run.saw_invalid_password ? L"yes" : L"no") +
+                            L"；crc_failure=" + (run.saw_crc_failure ? L"yes" : L"no") +
+                            L"；explicit_error=" + (run.saw_explicit_error ? L"yes" : L"no") +
+                            L"；partial_success=" + (partial_success ? L"yes" : L"no"));
+            if (extraction_ok) {
+                if (!MoveTree(attempt, destination, result.changed_files)) {
+                    AppendLog(L"解壓成功但無法將結果移入輸出資料夾：" + archive.filename().wstring());
+                    std::error_code cleanup_ec;
+                    SetFileAttributesW(attempt.wstring().c_str(), FILE_ATTRIBUTE_NORMAL);
+                    fs::remove_all(attempt, cleanup_ec);
+                    RemoveTempPath(carved);
+                    return result;
+                }
+                result.success = true;
+                result.integrity_warning = partial_success || run.saw_crc_failure || run.saw_explicit_error;
+                result.password = passwords[i];
                 SetFileAttributesW(attempt.wstring().c_str(), FILE_ATTRIBUTE_NORMAL);
+                std::error_code cleanup_ec;
                 fs::remove_all(attempt, cleanup_ec);
+                AppendLog(L"解壓成功：" + group.primary.filename().wstring() + L"；格式 " + KindName(kind) +
+                          L"；偏移 " + std::to_wstring(candidate.offset) + L"；引擎 " + engine.filename().wstring() +
+                          L"；回傳碼 " + std::to_wstring(run.exit_code) + L"；耗時 " + FormatElapsed(run.elapsed_ms) +
+                          (warning_only ? L"（工具回報警告，但結果已產生）" : L"") +
+                          (partial_success ? (run.saw_crc_failure
+                              ? L"（工具回報 CRC／校驗錯誤；密碼未判定為錯誤，已移交可讀取的部分，原始壓縮檔不會自動刪除）"
+                              : L"（部分檔案成功，但整體回傳碼為 2；原始壓縮檔不會自動刪除）") : L"") + L"。");
+                PostStatus(L"第 " + std::to_wstring(depth + 1) + L" 層完成，已產生輸出");
+                RemoveTempPath(carved);
                 return result;
             }
-            result.success = true;
-            result.integrity_warning = partial_success || run.saw_crc_failure || run.saw_explicit_error;
-            result.password = passwords[i];
-            SetFileAttributesW(attempt.wstring().c_str(), FILE_ATTRIBUTE_NORMAL);
+            if (!run.launched) {
+                AppendLog(L"無法啟動解壓工具：" + engine.wstring());
+            } else if (run.cancelled) {
+                AppendLog(label + L"：已取消。");
+            } else if (run.saw_disk_error) {
+                saw_disk = true;
+                AppendLog(label + L"：輸出超過安全上限或磁碟空間不足，已停止。這不是密碼錯誤。");
+            } else if (run.timed_out) {
+                AppendLog(label + L"：超過 30 分鐘沒有工具或檔案活動，已終止子程序。請檢查密碼、磁碟、檔案鎖定及解壓工具版本。");
+            } else {
+                AppendLog(label + L"：失敗，回傳碼 " + std::to_wstring(run.exit_code) +
+                          L"，耗時 " + FormatElapsed(run.elapsed_ms) + L"。引擎 " + engine.filename().wstring() + L"。");
+            }
+            if (!run.output_tail.empty()) AppendLog(L"解壓工具最後輸出：\r\n" + run.output_tail);
+            if (verdict == EngineVerdict::OpenFormat || (run.saw_open_failure && !run.saw_invalid_password)) {
+                saw_open = true;
+                candidate_open_failure = true;
+                AppendLog(L"診斷：解壓工具無法開啟此檔（格式不符、不支援或已損毀），回傳碼 " +
+                          std::to_wstring(run.exit_code) + L"。這不是密碼錯誤。");
+            } else if (verdict == EngineVerdict::MissingVolume || run.saw_missing_volume) {
+                saw_volume = true;
+                AppendLog(L"診斷：缺少後續分割卷。這不是密碼錯誤。");
+            } else if (verdict == EngineVerdict::DiskIo) {
+                saw_disk = true;
+                AppendLog(L"診斷：磁碟或輸出錯誤。這不是密碼錯誤。");
+            } else if (run.saw_invalid_password || verdict == EngineVerdict::WrongPassword) {
+                saw_password = true;
+                AppendLog(i + 1 < passwords.size()
+                              ? L"診斷：此候選密碼被解壓工具拒絕，將繼續嘗試下一個候選。"
+                              : L"診斷：解壓工具明確回報密碼錯誤。");
+            } else if (run.saw_crc_failure || verdict == EngineVerdict::Integrity) {
+                AppendLog(L"診斷：解壓工具回報 CRC／校驗錯誤；密碼可能已通過，但檔案或分割卷可能不完整。");
+            }
             std::error_code cleanup_ec;
+            SetFileAttributesW(attempt.wstring().c_str(), FILE_ATTRIBUTE_NORMAL);
             fs::remove_all(attempt, cleanup_ec);
-            AppendLog(L"解壓成功：" + archive.filename().wstring() + L"；回傳碼 " +
-                      std::to_wstring(run.exit_code) + L"；耗時 " + FormatElapsed(run.elapsed_ms) +
-                      (warning_only ? L"（工具回報警告，但結果已產生）" : L"") +
-                      (partial_success ? (run.saw_crc_failure
-                          ? L"（工具回報 CRC／校驗錯誤；密碼未判定為錯誤，已移交可讀取的部分，原始壓縮檔不會自動刪除）"
-                          : L"（部分檔案成功，但整體回傳碼為 2；原始壓縮檔不會自動刪除）") : L"") + L"。");
-            PostStatus(L"第 " + std::to_wstring(depth + 1) + L" 層完成，已產生輸出");
-            return result;
+            if (candidate_open_failure || saw_volume || saw_disk || run.cancelled) break;
         }
-        if (!run.launched) {
-            AppendLog(L"無法啟動解壓工具：" + engine.wstring());
-        } else if (run.cancelled) {
-            AppendLog(label + L"：已取消。");
-        } else if (run.timed_out) {
-            AppendLog(label + L"：超過 30 分鐘沒有工具或檔案活動，已終止子程序。請檢查密碼、磁碟、檔案鎖定及解壓工具版本。");
-        } else {
-            AppendLog(label + L"：失敗，回傳碼 " + std::to_wstring(run.exit_code) +
-                      L"，耗時 " + FormatElapsed(run.elapsed_ms) + L"。");
-        }
-        if (!run.output_tail.empty()) AppendLog(L"解壓工具最後輸出：\r\n" + run.output_tail);
-        if (run.saw_invalid_password) AppendLog(L"診斷：解壓工具明確回報密碼錯誤。");
-        else if (run.saw_crc_failure) AppendLog(L"診斷：解壓工具回報 CRC／校驗錯誤；密碼可能已通過，但檔案或分割卷可能不完整。");
-        std::error_code cleanup_ec;
-        SetFileAttributesW(attempt.wstring().c_str(), FILE_ATTRIBUTE_NORMAL);
-        fs::remove_all(attempt, cleanup_ec);
+        RemoveTempPath(carved);
     }
     if (g_cancel_requested.load()) AppendLog(L"處理已取消，未刪除任何未完成的壓縮檔。");
-    else AppendLog(L"本層所有密碼均失敗，檔案保留供重新處理：" + archive.filename().wstring());
+    else if (saw_open && !saw_password) AppendLog(L"無法開啟壓縮內容（格式不符、不支援或已損毀），檔案保留：" + group.primary.filename().wstring());
+    else if (saw_volume) AppendLog(L"分割卷不完整，檔案保留：" + group.primary.filename().wstring());
+    else if (saw_disk) AppendLog(L"因為磁碟空間或輸出上限而停止，檔案保留：" + group.primary.filename().wstring());
+    else AppendLog(L"本層所有密碼均失敗，檔案保留供重新處理：" + group.primary.filename().wstring());
     return result;
 }
 
@@ -2104,8 +2273,21 @@ static void ProcessInput(const fs::path& input, const fs::path& destination, con
     const fs::path engine(engine_name);
     const ArchiveGroup initial_group = ResolveArchiveGroup(input);
     WriteDiagnostic(L"DETECT", L"input=" + input.wstring() + L"；kind=" + KindName(initial_group.kind) +
+                    L"；offset=" + std::to_wstring(initial_group.payload_offset) +
                     L"；primary=" + initial_group.primary.wstring() + L"；segmented=" +
                     (initial_group.segmented ? L"yes" : L"no") + L"；parts=" + std::to_wstring(initial_group.parts.size()));
+    if (initial_group.kind != ArchiveKind::Unknown) {
+        AppendLog(L"內容辨識：" + KindName(initial_group.kind) + L"，偏移 " + std::to_wstring(initial_group.payload_offset) + L"。");
+    }
+    {
+        std::wstring matched_rule;
+        StripConfiguredDisguiseText(input.filename().wstring(), matched_rule);
+        if (!matched_rule.empty()) AppendLog(L"偽裝檔名規則符合，改以檔案內容確認是否為壓縮檔。");
+    }
+    if (!initial_group.missing_volumes.empty()) {
+        AppendLog(L"分割卷不完整。缺少的卷會使解壓失敗，這不是密碼錯誤。");
+        WriteDiagnostic(L"MISSING_VOLUME", L"count=" + std::to_wstring(initial_group.missing_volumes.size()));
+    }
     if (initial_group.kind == ArchiveKind::Unknown || initial_group.primary.empty() || !fs::exists(initial_group.primary)) {
         WriteDiagnostic(L"ERROR", L"無法辨識輸入檔案內容或分割檔群組：" + input.wstring());
         AppendLog(L"無法由檔案內容或分割檔命名辨識 ZIP、7Z、RAR 或 LZ4：" + input.filename().wstring());
@@ -2119,7 +2301,10 @@ static void ProcessInput(const fs::path& input, const fs::path& destination, con
         return;
     }
     WriteDiagnostic(L"SYSTEM", SystemSnapshot(destination));
-    const fs::path initial_archive = RenameWithCorrectExtension(initial_group.primary, initial_group.kind, initial_group.segmented);
+    const bool embedded_payload = initial_group.payload_offset > 0;
+    const fs::path initial_archive = embedded_payload
+        ? initial_group.primary
+        : RenameWithCorrectExtension(initial_group.primary, initial_group.kind, initial_group.segmented);
     ArchiveGroup normalized_initial = initial_group;
     normalized_initial.primary = initial_archive;
     if (!normalized_initial.segmented) {
@@ -2134,6 +2319,7 @@ static void ProcessInput(const fs::path& input, const fs::path& destination, con
     std::queue<ArchiveJob> jobs;
     jobs.push({normalized_initial, 0});
     std::set<std::wstring> processed;
+    std::set<uint64_t> seen_hashes;
     std::vector<ArchiveGroup> successful_archives;
     int extracted_layers = 0;
 
@@ -2149,12 +2335,18 @@ static void ProcessInput(const fs::path& input, const fs::path& destination, con
         const ArchiveJob job = jobs.front();
         jobs.pop();
         if (job.depth >= MAX_LAYERS) {
-            AppendLog(L"已達到最多 5 層限制，停止掃描更深的壓縮檔。");
+            AppendLog(L"已達到最多 " + std::to_wstring(MAX_LAYERS) + L" 層限制，停止掃描更深的壓縮檔。");
             continue;
         }
         const std::wstring key = PathKey(job.group.primary);
         if (processed.count(key)) continue;
         processed.insert(key);
+        const uint64_t content_hash = FingerprintFile(job.group.primary);
+        if (content_hash != 0 && !seen_hashes.insert(content_hash).second) {
+            AppendLog(L"相同內容已經處理過，略過重複檔：" + job.group.primary.filename().wstring());
+            WriteDiagnostic(L"DUPLICATE", L"depth=" + std::to_wstring(job.depth + 1));
+            continue;
+        }
         ExtractionResult extraction = TestAndExtract(job.group, destination, passwords, engine, job.depth);
         if (!extraction.success && !g_cancel_requested.load()) {
             AppendLog(L"第 " + std::to_wstring(job.depth + 1) + L" 層現有密碼均未成功；可輸入該層專用密碼再試一次。");
@@ -2163,13 +2355,17 @@ static void ProcessInput(const fs::path& input, const fs::path& destination, con
                 std::vector<std::wstring> additional{additional_password};
                 ExtractionResult retry = TestAndExtract(job.group, destination, additional, engine, job.depth);
                 if (retry.success) {
-                    passwords.push_back(additional_password);
                     extraction = std::move(retry);
                     AppendLog(L"第 " + std::to_wstring(job.depth + 1) + L" 層使用補充密碼成功；已加入後續層候選。");
                 }
             }
         }
         if (!extraction.success) continue;
+        // The password that opened this layer is the best guess for the next
+        // layer. Trying the original list from the top again reports a wrong
+        // password for candidates that already failed, which on a large inner
+        // archive can take a long time before the working password is reached.
+        PromoteSuccessfulPassword(passwords, extraction.password);
         ++extracted_layers;
         if (!extraction.integrity_warning) {
             successful_archives.push_back(job.group);
@@ -2206,7 +2402,9 @@ static void ProcessInput(const fs::path& input, const fs::path& destination, con
             before_files.insert(PathKey(changed));
             const ArchiveGroup nested_group = ResolveArchiveGroup(changed);
             if (nested_group.kind == ArchiveKind::Unknown || nested_group.primary.empty()) continue;
-            const fs::path normalized = RenameWithCorrectExtension(nested_group.primary, nested_group.kind, nested_group.segmented);
+            const fs::path normalized = nested_group.payload_offset > 0
+                ? nested_group.primary
+                : RenameWithCorrectExtension(nested_group.primary, nested_group.kind, nested_group.segmented);
             ArchiveGroup normalized_nested = nested_group;
             normalized_nested.primary = normalized;
             if (!normalized_nested.segmented) {
@@ -2216,6 +2414,7 @@ static void ProcessInput(const fs::path& input, const fs::path& destination, con
             const std::wstring nested_key = PathKey(normalized);
             if (processed.count(nested_key)) continue;
             WriteDiagnostic(L"NESTED_DETECT", L"depth=" + std::to_wstring(job.depth + 2) + L"；kind=" + KindName(normalized_nested.kind) +
+                            L"；offset=" + std::to_wstring(normalized_nested.payload_offset) +
                             L"；primary=" + normalized.wstring() + L"；segmented=" +
                             (normalized_nested.segmented ? L"yes" : L"no") + L"；parts=" + std::to_wstring(normalized_nested.parts.size()));
             AppendLog(L"發現第 " + std::to_wstring(job.depth + 2) + L" 層 " + KindName(normalized_nested.kind) +
@@ -2429,7 +2628,7 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM 
                                     WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
                                     S(18), S(96), S(987), S(335), hwnd, reinterpret_cast<HMENU>(ID_LOG), g_instance, nullptr);
             ApplyFont(g_log);
-            g_hint = CreateWindowW(L"STATIC", L"拖放區：來源檔案會直接改成真實副檔名；支援 RAR／ZIP／7Z 混合巢狀，最多 5 層。",
+            g_hint = CreateWindowW(L"STATIC", L"拖放區：依檔案內容辨識壓縮檔，可處理偽裝與內嵌格式；混合巢狀最多 8 層。",
                                       WS_CHILD | WS_VISIBLE, S(18), S(440), S(850), S(22), hwnd, nullptr, g_instance, nullptr);
             ApplyFont(g_hint);
             g_progress = CreateWindowExW(0, PROGRESS_CLASSW, L"",
@@ -2602,7 +2801,53 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM 
     return DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
+static int RunDetectMode(const std::wstring& path, const std::wstring& out_path) {
+    const auto found = detect::FindArchivesInFile(std::filesystem::path(path));
+    uint8_t head[8] = {};
+    {
+        std::ifstream input(std::filesystem::path(path), std::ios::binary);
+        if (input) input.read(reinterpret_cast<char*>(head), sizeof(head));
+    }
+    std::string text;
+    if (found.empty()) {
+        text = "kind=NONE\toffset=0\tlength=0\tcarve=no\n";
+    } else {
+        const detect::Candidate& candidate = found.front();
+        const bool carve = detect::ShouldCarve(candidate, head, sizeof(head));
+        text = "kind=" + std::string(detect::KindNameAscii(candidate.kind)) +
+               "\toffset=" + std::to_string(candidate.offset) +
+               "\tlength=" + std::to_string(candidate.length) +
+               "\tcarve=" + (carve ? "yes" : "no") + "\n";
+    }
+    if (!out_path.empty()) {
+        std::ofstream output(std::filesystem::path(out_path), std::ios::binary | std::ios::trunc);
+        if (!output) return 3;
+        output.write(text.data(), static_cast<std::streamsize>(text.size()));
+    }
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+        HANDLE console = GetStdHandle(STD_OUTPUT_HANDLE);
+        DWORD written = 0;
+        if (console != nullptr && console != INVALID_HANDLE_VALUE) {
+            WriteFile(console, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+        }
+        FreeConsole();
+    }
+    return found.empty() ? 2 : 0;
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show_command) {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv != nullptr && argc >= 3 && _wcsicmp(argv[1], L"--detect") == 0) {
+        std::wstring out_path;
+        for (int i = 3; i + 1 < argc; ++i) {
+            if (_wcsicmp(argv[i], L"--out") == 0) out_path = argv[i + 1];
+        }
+        const std::wstring target = argv[2];
+        LocalFree(argv);
+        return RunDetectMode(target, out_path);
+    }
+    if (argv != nullptr) LocalFree(argv);
     g_instance = instance;
     EnableDpiAwareness();
     HDC screen_dc = GetDC(nullptr);
